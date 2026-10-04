@@ -6,8 +6,8 @@ class SupabaseService {
   SupabaseService._internal();
 
   // Masukkan URL dan Anon Key Supabase Anda di sini
-  static const String supabaseUrl = 'https://YOUR_SUPABASE_PROJECT.supabase.co';
-  static const String supabaseAnonKey = 'YOUR_SUPABASE_ANON_KEY';
+  static const String supabaseUrl = 'https://nnndofmmmdgpijbzrzjq.supabase.co';
+  static const String supabaseAnonKey = 'sb_publishable_O1HG6HTe_4lglVC9IiqBBw_hVlWPzcf';
 
   SupabaseClient? _client;
 

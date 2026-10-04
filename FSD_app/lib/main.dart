@@ -1,10 +1,11 @@
-import 'package:flutter/material';
+import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'screens/dashboard_screen.dart';
+import 'services/supabase_service.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  // Catatan: Inisialisasi Supabase diletakkan di SupabaseService
+  await SupabaseService.instance.init();
   runApp(const RetailApp());
 }
 
