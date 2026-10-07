@@ -5,6 +5,7 @@ class Product {
   final double price;
   int stock;
   final int minStock;
+  final String? sku;
 
   Product({
     required this.id,
@@ -13,6 +14,7 @@ class Product {
     required this.price,
     required this.stock,
     required this.minStock,
+    this.sku,
   });
 
   factory Product.fromJson(Map<String, dynamic> json) {
@@ -23,6 +25,7 @@ class Product {
       price: (json['price'] as num).toDouble(),
       stock: json['stock'] ?? 0,
       minStock: json['min_stock'] ?? 5,
+      sku: json['sku'] as String?,
     );
   }
 
@@ -33,6 +36,36 @@ class Product {
       'price': price,
       'stock': stock,
       'min_stock': minStock,
+      if (sku != null) 'sku': sku,
     };
   }
+
+  Product copyWith({
+    String? id,
+    String? name,
+    String? category,
+    double? price,
+    int? stock,
+    int? minStock,
+    String? sku,
+  }) {
+    return Product(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      category: category ?? this.category,
+      price: price ?? this.price,
+      stock: stock ?? this.stock,
+      minStock: minStock ?? this.minStock,
+      sku: sku ?? this.sku,
+    );
+  }
+
+  /// Status indikator stok
+  StockStatus get stockStatus {
+    if (stock <= 0) return StockStatus.empty;
+    if (stock < minStock) return StockStatus.low;
+    return StockStatus.safe;
+  }
 }
+
+enum StockStatus { empty, low, safe }

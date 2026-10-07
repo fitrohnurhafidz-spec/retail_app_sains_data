@@ -1,4 +1,3 @@
-import 'dart:math';
 
 class SalesDataPoint {
   final int day;
