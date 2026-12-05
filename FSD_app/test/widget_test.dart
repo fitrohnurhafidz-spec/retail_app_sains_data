@@ -14,6 +14,9 @@ void main() {
 
     expect(find.text('Kasir Retail'), findsOneWidget);
     expect(find.text('Masuk'), findsWidgets);
+    expect(find.text('Kata Sandi'), findsOneWidget);
+    expect(find.text('Ingat Saya'), findsOneWidget);
+    expect(find.text('Masuk dengan Google'), findsOneWidget);
   });
 
   testWidgets('TopNotification shows and auto-dismisses',

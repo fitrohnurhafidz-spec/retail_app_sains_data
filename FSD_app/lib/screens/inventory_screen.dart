@@ -103,17 +103,23 @@ class _InventoryScreenState extends State<InventoryScreen> {
 
   Color _getStockColor(StockStatus status) {
     switch (status) {
-      case StockStatus.empty: return const Color(0xFFB71C1C);
-      case StockStatus.low: return const Color(0xFFBF360C);
-      case StockStatus.safe: return const Color(0xFF1B5E20);
+      case StockStatus.empty:
+        return const Color(0xFFB71C1C);
+      case StockStatus.low:
+        return const Color(0xFFE65100);
+      case StockStatus.safe:
+        return const Color(0xFF1B5E20);
     }
   }
 
   String _getStockLabel(StockStatus status) {
     switch (status) {
-      case StockStatus.empty: return 'HABIS';
-      case StockStatus.low: return 'MENIPIS';
-      case StockStatus.safe: return 'AMAN';
+      case StockStatus.empty:
+        return 'Segera Restock';
+      case StockStatus.low:
+        return 'Menipis';
+      case StockStatus.safe:
+        return 'Aman';
     }
   }
 
@@ -169,15 +175,28 @@ class _InventoryScreenState extends State<InventoryScreen> {
       ),
     );
 
-    if (saved != true) return;
+    if (saved != true || !mounted) return;
+
+    final productName = nameCtrl.text.trim();
+    if (productName.isEmpty) {
+      TopNotification.show(
+        context,
+        'Nama barang wajib diisi',
+        TopNotificationType.warning,
+      );
+      return;
+    }
+
+    final parsedMinStock = (int.tryParse(minStockCtrl.text) ?? 5).clamp(0, 100000);
+    final parsedStock = (int.tryParse(stockCtrl.text) ?? 0).clamp(0, 100000);
 
     final product = Product(
       id: existing?.id ?? '',
-      name: nameCtrl.text.trim(),
+      name: productName,
       category: categoryCtrl.text.trim().isEmpty ? 'Umum' : categoryCtrl.text.trim(),
-      price: double.tryParse(priceCtrl.text) ?? 0,
-      stock: int.tryParse(stockCtrl.text) ?? 0,
-      minStock: int.tryParse(minStockCtrl.text) ?? 5,
+      price: (double.tryParse(priceCtrl.text) ?? 0).clamp(0, double.infinity),
+      stock: parsedStock,
+      minStock: parsedMinStock,
       sku: skuCtrl.text.trim().isEmpty ? null : skuCtrl.text.trim(),
     );
 
@@ -324,8 +343,31 @@ class _InventoryScreenState extends State<InventoryScreen> {
         backgroundColor: _kPrimary,
         foregroundColor: Colors.white,
         elevation: 0,
-        title: Text('Manajemen Stok',
-            style: GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w700)),
+        title: Row(
+          children: [
+            Flexible(
+              child: Text('Manajemen Stok',
+                  style: GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w700),
+                  overflow: TextOverflow.ellipsis),
+            ),
+            const SizedBox(width: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.18),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(
+                _canManage ? 'Admin' : 'Kasir (Lihat)',
+                style: GoogleFonts.plusJakartaSans(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: Colors.white,
+                ),
+              ),
+            ),
+          ],
+        ),
         actions: [
           if (_canManage)
             IconButton(

@@ -40,6 +40,109 @@ class DataScienceService {
   }
 
   // -------------------------------------------------------------
+  // 1B. SUPERVISED LEARNING: Linear Regression Stok & Restock Produk
+  // -------------------------------------------------------------
+  /// Menganalisis histori penjualan harian per produk dengan Regresi Linear
+  /// untuk menentukan status stok ("Aman", "Menipis", "Segera Restock")
+  /// dan estimasi jumlah pembelian ulang.
+  static List<Map<String, dynamic>> predictStockRestockLinearRegression({
+    required List<Map<String, dynamic>> productPerf,
+    required Map<String, List<int>> dailySalesByProduct,
+    int horizonDays = 7,
+  }) {
+    if (productPerf.isEmpty) return [];
+
+    final List<Map<String, dynamic>> results = [];
+    for (final item in productPerf) {
+      final id = (item['product_id'] ?? '').toString();
+      final name = (item['name'] ?? '-').toString();
+      final category = (item['category'] ?? 'Umum').toString();
+      final stock = (item['stock'] as num?)?.toInt() ?? 0;
+      final minStock = (item['min_stock'] as num?)?.toInt() ?? 5;
+      final totalQty = (item['total_qty'] as num?)?.toInt() ?? 0;
+
+      final series = dailySalesByProduct[id];
+      double slope = 0;
+      double avgDaily = 0;
+      double predicted7Days = 0;
+
+      if (series != null && series.isNotEmpty) {
+        final points = series
+            .asMap()
+            .entries
+            .map((e) => SalesDataPoint(e.key, e.value.toDouble()))
+            .toList();
+        final reg = predictFutureSales(points, 1);
+        slope = (reg['slope'] as num).toDouble();
+        final intercept = (reg['intercept'] as num).toDouble();
+        final n = points.length;
+        for (int i = 1; i <= horizonDays; i++) {
+          final v = slope * (n + i) + intercept;
+          if (v > 0) predicted7Days += v;
+        }
+        avgDaily = series.fold<int>(0, (s, v) => s + v) / series.length;
+        if (predicted7Days <= 0 && avgDaily > 0) {
+          predicted7Days = avgDaily * horizonDays;
+        }
+      } else {
+        avgDaily = totalQty / 30.0;
+        predicted7Days = avgDaily * horizonDays;
+      }
+
+      final predictedDaily = predicted7Days / horizonDays;
+      final projectedStock = stock - predicted7Days;
+
+      String status;
+      int priorityRank;
+      if (stock <= 0 || stock < minStock || projectedStock <= 0) {
+        status = 'Segera Restock';
+        priorityRank = 0;
+      } else if (stock <= (minStock * 1.5).ceil() || projectedStock < minStock) {
+        status = 'Menipis';
+        priorityRank = 1;
+      } else {
+        status = 'Aman';
+        priorityRank = 2;
+      }
+
+      final targetStock =
+          (predicted7Days.ceil() + minStock).clamp(minStock * 2, 100000);
+      final recommendedRestockQty =
+          status == 'Aman' ? 0 : (targetStock - stock).clamp(1, 100000);
+
+      final daysUntilEmpty = predictedDaily > 0.05
+          ? (stock / predictedDaily).floor()
+          : (stock <= 0 ? 0 : 999);
+
+      results.add({
+        'product_id': id,
+        'name': name,
+        'category': category,
+        'stock': stock,
+        'min_stock': minStock,
+        'total_qty': totalQty,
+        'slope': slope,
+        'predicted_daily': predictedDaily,
+        'predicted_7_days': predicted7Days,
+        'projected_stock': projectedStock,
+        'days_until_empty': daysUntilEmpty,
+        'stock_status': status,
+        'priority_rank': priorityRank,
+        'recommended_restock_qty': recommendedRestockQty,
+      });
+    }
+
+    results.sort((a, b) {
+      final rankCmp =
+          (a['priority_rank'] as int).compareTo(b['priority_rank'] as int);
+      if (rankCmp != 0) return rankCmp;
+      return (b['recommended_restock_qty'] as int)
+          .compareTo(a['recommended_restock_qty'] as int);
+    });
+    return results;
+  }
+
+  // -------------------------------------------------------------
   // 2. UNSUPERVISED LEARNING: K-Means Clustering (Klaster Barang)
   // -------------------------------------------------------------
   /// Klasterisasi produk berdasarkan total kuantitas terjual & harga.

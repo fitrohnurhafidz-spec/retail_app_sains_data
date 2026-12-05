@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/product_model.dart';
 
@@ -16,9 +17,14 @@ class SupabaseService {
   static final SupabaseService instance = SupabaseService._internal();
   SupabaseService._internal();
 
-  static const String supabaseUrl = 'https://nnndofmmmdgpijbzrzjq.supabase.co';
-  static const String supabaseAnonKey =
-      'sb_publishable_O1HG6HTe_4lglVC9IiqBBw_hVlWPzcf';
+  static const String supabaseUrl = String.fromEnvironment(
+    'SUPABASE_URL',
+    defaultValue: 'https://nnndofmmmdgpijbzrzjq.supabase.co',
+  );
+  static const String supabaseAnonKey = String.fromEnvironment(
+    'SUPABASE_ANON_KEY',
+    defaultValue: 'sb_publishable_O1HG6HTe_4lglVC9IiqBBw_hVlWPzcf',
+  );
 
   SupabaseClient? _client;
 
@@ -48,6 +54,43 @@ class SupabaseService {
     if (role == null && appMeta['role'] is String) role = appMeta['role'] as String;
     if (role == 'owner' || role == 'admin' || role == 'kasir') return role!;
     return 'kasir';
+  }
+
+  /// Sinkronisasi role dari tabel `profiles` (termasuk user Google Sign-In).
+  Future<String> fetchCurrentUserRole() async {
+    final user = currentUser;
+    if (user == null) return 'kasir';
+    final fallback = currentUserRole;
+    try {
+      final row = await client
+          .from('profiles')
+          .select('role')
+          .eq('id', user.id)
+          .maybeSingle();
+      if (row != null && row['role'] is String) {
+        final role = row['role'] as String;
+        if (role == 'owner' || role == 'admin' || role == 'kasir') {
+          return role;
+        }
+      }
+      // Jika user baru (mis. Google OAuth), buat profil default jika belum ada.
+      await client.from('profiles').upsert({
+        'id': user.id,
+        'email': user.email,
+        'role': fallback,
+      });
+    } catch (_) {
+      // Fallback ke metadata jika tabel profiles / RLS belum tersedia.
+    }
+    return fallback;
+  }
+
+  /// Login dengan Google OAuth melalui Supabase Auth (Web & Mobile).
+  Future<bool> signInWithGoogle() async {
+    return client.auth.signInWithOAuth(
+      OAuthProvider.google,
+      redirectTo: kIsWeb ? Uri.base.origin : 'io.supabase.flutter://login-callback/',
+    );
   }
 
   // ─────────────────── PRODUCTS ───────────────────
@@ -217,11 +260,14 @@ class SupabaseService {
   /// Jumlah produk dengan stok menipis (< minStock)
   Future<int> getLowStockCount() async {
     try {
-      final rows = await client
-          .from('products')
-          .select('stock, min_stock')
-          .lt('stock', 5);
-      return (rows as List).length;
+      final rows = await client.from('products').select('stock, min_stock');
+      int count = 0;
+      for (final r in rows as List) {
+        final stock = (r['stock'] as num?)?.toInt() ?? 0;
+        final minStock = (r['min_stock'] as num?)?.toInt() ?? 5;
+        if (stock < minStock) count++;
+      }
+      return count;
     } catch (_) {
       return 0;
     }
@@ -315,6 +361,44 @@ class SupabaseService {
     } catch (_) {
       return [];
     }
+  }
+
+  /// Riwayat penjualan harian per produk untuk N hari terakhir (untuk Regresi Linear stok).
+  Future<Map<String, List<int>>> getProductDailySales({int days = 14}) async {
+    final Map<String, List<int>> seriesByProduct = {};
+    try {
+      final now = DateTime.now();
+      final start = DateTime(now.year, now.month, now.day)
+          .subtract(Duration(days: days - 1));
+      final rows = await client
+          .from('transaction_details')
+          .select('product_id, quantity, transactions!inner(created_at)')
+          .gte('transactions.created_at', start.toIso8601String());
+
+      for (final r in rows as List) {
+        final productId = (r['product_id'] ?? '').toString();
+        if (productId.isEmpty) continue;
+        final tx = r['transactions'];
+        final createdAtStr = tx is Map ? tx['created_at']?.toString() : null;
+        if (createdAtStr == null) continue;
+        final createdAt = DateTime.tryParse(createdAtStr)?.toLocal();
+        if (createdAt == null) continue;
+
+        final dayIndex = DateTime(createdAt.year, createdAt.month, createdAt.day)
+            .difference(start)
+            .inDays;
+        if (dayIndex < 0 || dayIndex >= days) continue;
+
+        final list = seriesByProduct.putIfAbsent(
+          productId,
+          () => List<int>.filled(days, 0),
+        );
+        list[dayIndex] += (r['quantity'] as num?)?.toInt() ?? 0;
+      }
+    } catch (_) {
+      // Abaikan jika gagal mengambil riwayat detail harian
+    }
+    return seriesByProduct;
   }
 
   /// Detail transaksi yang dikelompokkan per transaksi (untuk market basket / cross-selling)

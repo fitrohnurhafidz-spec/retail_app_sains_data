@@ -7,6 +7,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
 import '../services/supabase_service.dart';
 import '../services/data_science_service.dart';
+import '../services/gemini_assistant_service.dart';
 import '../widgets/top_notification.dart';
 
 // ─── Warna Tema Laporan ──────────────────────────────────────────────────────
@@ -51,6 +52,13 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
   // Sains Data
   List<Map<String, dynamic>> _productPerf = [];
   List<Map<String, dynamic>> _revenue30 = [];
+  Map<String, List<int>> _productDailySales = {};
+
+  // Smart Store Assistant (Google Gemini)
+  final _geminiQuestionCtrl = TextEditingController();
+  GeminiInsightResult? _geminiResult;
+  bool _geminiLoading = false;
+  bool _hasGeminiKey = false;
 
   // Realtime
   StreamSubscription<List<Map<String, dynamic>>>? _txSub;
@@ -62,8 +70,14 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
   void initState() {
     super.initState();
     _tabCtrl = TabController(length: 4, vsync: this);
+    _checkGeminiKey();
     _loadAll();
     _subscribeRealtime();
+  }
+
+  Future<void> _checkGeminiKey() async {
+    final hasKey = await GeminiAssistantService.hasApiKey();
+    if (mounted) setState(() => _hasGeminiKey = hasKey);
   }
 
   void _subscribeRealtime() {
@@ -91,6 +105,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
     _txSub?.cancel();
     _detailsSub?.cancel();
     _productsSub?.cancel();
+    _geminiQuestionCtrl.dispose();
     _tabCtrl.dispose();
     super.dispose();
   }
@@ -115,8 +130,10 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
       SupabaseService.instance.getTransactionCount(from: todayStart),
       SupabaseService.instance.getProductPerformance(),
       SupabaseService.instance.getDailyRevenue(30),
+      SupabaseService.instance.getProductDailySales(days: 14),
     ]);
 
+    if (!mounted) return;
     setState(() {
       _revenueToday = results[0] as double;
       _revenueWeek = results[1] as double;
@@ -130,6 +147,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
       _txCountToday = results[9] as int;
       _productPerf = results[10] as List<Map<String, dynamic>>;
       _revenue30 = results[11] as List<Map<String, dynamic>>;
+      _productDailySales = results[12] as Map<String, List<int>>;
       _isLoading = false;
     });
   }
@@ -143,13 +161,20 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
         backgroundColor: _kPrimary,
         foregroundColor: Colors.white,
         elevation: 0,
-        title: Text('Dashboard & Laporan',
+        title: Text('Dashboard Pemilik Toko',
             style: GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w700)),
         actions: [
           IconButton(
             icon: const Icon(Icons.refresh_rounded),
             onPressed: _loadAll,
             tooltip: 'Perbarui data',
+          ),
+          IconButton(
+            icon: const Icon(Icons.logout_rounded),
+            onPressed: () async {
+              await SupabaseService.instance.client.auth.signOut();
+            },
+            tooltip: 'Keluar',
           ),
         ],
         bottom: TabBar(
@@ -183,95 +208,500 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
   }
 
   // ── TAB 1: RINGKASAN ───────────────────────────────────────────────────────
+  List<Map<String, dynamic>> get _restockForecasts =>
+      DataScienceService.predictStockRestockLinearRegression(
+        productPerf: _productPerf,
+        dailySalesByProduct: _productDailySales,
+      );
+
+  ({double total, double slope}) get _revenueForecast7Days {
+    final points = _revenue30
+        .asMap()
+        .entries
+        .map((e) => SalesDataPoint(e.key, (e.value['revenue'] as num).toDouble()))
+        .toList();
+    if (points.length < 2) return (total: 0, slope: 0);
+    final m = DataScienceService.predictFutureSales(points, 1);
+    final slope = (m['slope'] as num).toDouble();
+    final intercept = (m['intercept'] as num).toDouble();
+    final n = points.length;
+    double total = 0;
+    for (int i = 1; i <= 7; i++) {
+      final v = slope * (n + i) + intercept;
+      total += v < 0 ? 0 : v;
+    }
+    return (total: total, slope: slope);
+  }
+
+  Future<void> _generateGeminiInsight() async {
+    setState(() => _geminiLoading = true);
+    final revForecast = _revenueForecast7Days;
+    final res = await GeminiAssistantService.generateStoreInsight(
+      revenueToday: _revenueToday,
+      revenueWeek: _revenueWeek,
+      revenueMonth: _revenueMonth,
+      txToday: _txCountToday,
+      txMonth: _txCountMonth,
+      projectedRevenue7Days: revForecast.total,
+      revenueSlope: revForecast.slope,
+      bestSellers: _bestSellers,
+      restockForecasts: _restockForecasts,
+      customQuestion: _geminiQuestionCtrl.text,
+    );
+    if (!mounted) return;
+    setState(() {
+      _geminiResult = res;
+      _geminiLoading = false;
+    });
+  }
+
+  Future<void> _showGeminiApiKeyDialog() async {
+    final currentKey = await GeminiAssistantService.getApiKey();
+    if (!mounted) return;
+    final ctrl = TextEditingController(text: currentKey);
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Text('Konfigurasi Google Gemini API',
+            style: GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w700)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Masukkan API Key Google Gemini untuk mengaktifkan ringkasan AI Smart Store Assistant.',
+              style: GoogleFonts.plusJakartaSans(
+                  fontSize: 12, color: Colors.grey.shade700),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: ctrl,
+              obscureText: true,
+              decoration: const InputDecoration(
+                labelText: 'Gemini API Key',
+                hintText: 'AIza...',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Batal'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Simpan'),
+          ),
+        ],
+      ),
+    );
+    if (saved != true || !mounted) return;
+    await GeminiAssistantService.saveApiKey(ctrl.text);
+    await _checkGeminiKey();
+    if (!mounted) return;
+    TopNotification.show(
+      context,
+      ctrl.text.trim().isEmpty
+          ? 'API Key Gemini dihapus (menggunakan mode lokal)'
+          : 'API Key Gemini berhasil disimpan',
+      TopNotificationType.success,
+    );
+  }
+
   Widget _buildSummaryTab() {
+    final restockForecasts = _restockForecasts;
     return RefreshIndicator(
       onRefresh: _loadAll,
       color: _kAccent,
       child: SingleChildScrollView(
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _buildPredictionSummaryCard(),
-            const SizedBox(height: 16),
-            _buildRealtimeDailyCard(),
-            const SizedBox(height: 20),
-            _sectionTitle('Omset & Pendapatan'),
-            const SizedBox(height: 10),
-
-            // Revenue cards
-            Row(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 1120),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Expanded(child: _metricCard(
-                  label: 'Hari Ini',
-                  value: _fmt.format(_revenueToday),
-                  icon: Icons.today_rounded,
-                  color: const Color(0xFF1565C0),
-                )),
-                const SizedBox(width: 10),
-                Expanded(child: _metricCard(
-                  label: 'Minggu Ini',
-                  value: _fmt.format(_revenueWeek),
-                  icon: Icons.date_range_rounded,
-                  color: const Color(0xFF00838F),
-                )),
+                _buildPredictionSummaryCard(),
+                const SizedBox(height: 16),
+                _buildGeminiAssistantCard(),
+                const SizedBox(height: 16),
+                _buildRealtimeDailyCard(),
+                const SizedBox(height: 20),
+                _sectionTitle('Omset & Pendapatan'),
+                const SizedBox(height: 10),
+
+                // Revenue cards
+                Row(
+                  children: [
+                    Expanded(child: _metricCard(
+                      label: 'Hari Ini',
+                      value: _fmt.format(_revenueToday),
+                      icon: Icons.today_rounded,
+                      color: const Color(0xFF1565C0),
+                    )),
+                    const SizedBox(width: 10),
+                    Expanded(child: _metricCard(
+                      label: 'Minggu Ini',
+                      value: _fmt.format(_revenueWeek),
+                      icon: Icons.date_range_rounded,
+                      color: const Color(0xFF00838F),
+                    )),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                _metricCard(
+                  label: 'Bulan Ini',
+                  value: _fmt.format(_revenueMonth),
+                  icon: Icons.calendar_month_rounded,
+                  color: const Color(0xFF6A1B9A),
+                  wide: true,
+                ),
+
+                const SizedBox(height: 20),
+                _sectionTitle('Statistik Operasional'),
+                const SizedBox(height: 10),
+
+                Row(
+                  children: [
+                    Expanded(child: _statCard(
+                      label: 'Total Transaksi',
+                      value: '$_txCountMonth',
+                      unit: 'transaksi',
+                      icon: Icons.receipt_long_rounded,
+                      color: const Color(0xFF1B5E20),
+                    )),
+                    const SizedBox(width: 10),
+                    Expanded(child: _statCard(
+                      label: 'Produk Terjual',
+                      value: '$_unitsSoldMonth',
+                      unit: 'unit',
+                      icon: Icons.sell_rounded,
+                      color: const Color(0xFFBF360C),
+                    )),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                _statCard(
+                  label: 'Stok Menipis / Perlu Restock',
+                  value: '$_lowStockCount',
+                  unit: 'produk',
+                  icon: Icons.warning_amber_rounded,
+                  color: _lowStockCount > 0 ? const Color(0xFFB71C1C) : const Color(0xFF1B5E20),
+                  wide: true,
+                  badge: _lowStockCount > 0 ? 'SEGERA RESTOCK' : 'AMAN',
+                ),
+
+                const SizedBox(height: 24),
+                _sectionTitle('Pantauan Stok Real-Time & Estimasi Restock (Regresi Linear)'),
+                const SizedBox(height: 10),
+                _buildLinearRegressionStockCard(restockForecasts),
+
+                const SizedBox(height: 24),
+                _sectionTitle('5 Produk Terlaris Bulan Ini'),
+                const SizedBox(height: 10),
+                _buildBestSellerTable(),
+
+                const SizedBox(height: 24),
+                _sectionTitle('Preview & Ekspor / Cetak Laporan'),
+                const SizedBox(height: 10),
+                _buildReportPreview(),
               ],
             ),
-            const SizedBox(height: 10),
-            _metricCard(
-              label: 'Bulan Ini',
-              value: _fmt.format(_revenueMonth),
-              icon: Icons.calendar_month_rounded,
-              color: const Color(0xFF6A1B9A),
-              wide: true,
-            ),
-
-            const SizedBox(height: 20),
-            _sectionTitle('Statistik Operasional'),
-            const SizedBox(height: 10),
-
-            Row(
-              children: [
-                Expanded(child: _statCard(
-                  label: 'Total Transaksi',
-                  value: '$_txCountMonth',
-                  unit: 'transaksi',
-                  icon: Icons.receipt_long_rounded,
-                  color: const Color(0xFF1B5E20),
-                )),
-                const SizedBox(width: 10),
-                Expanded(child: _statCard(
-                  label: 'Produk Terjual',
-                  value: '$_unitsSoldMonth',
-                  unit: 'unit',
-                  icon: Icons.sell_rounded,
-                  color: const Color(0xFFBF360C),
-                )),
-              ],
-            ),
-            const SizedBox(height: 10),
-            _statCard(
-              label: 'Stok Menipis',
-              value: '$_lowStockCount',
-              unit: 'produk',
-              icon: Icons.warning_amber_rounded,
-              color: _lowStockCount > 0 ? const Color(0xFFB71C1C) : const Color(0xFF1B5E20),
-              wide: true,
-              badge: _lowStockCount > 0 ? 'PERLU RESTOCK' : null,
-            ),
-
-            const SizedBox(height: 24),
-            _sectionTitle('5 Produk Terlaris Bulan Ini'),
-            const SizedBox(height: 10),
-            _buildBestSellerTable(),
-
-            const SizedBox(height: 24),
-            _sectionTitle('Preview & Ekspor / Cetak Laporan'),
-            const SizedBox(height: 10),
-            _buildReportPreview(),
-          ],
+          ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildGeminiAssistantCard() {
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xFFB3E5FC)),
+        boxShadow: [
+          BoxShadow(
+            color: const Color(0xFF0277BD).withValues(alpha: 0.08),
+            blurRadius: 14,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(9),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFE1F5FE),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Icon(Icons.auto_awesome_rounded,
+                    color: _kPrimary, size: 22),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Smart Store Assistant (Google Gemini)',
+                      style: GoogleFonts.plusJakartaSans(
+                        fontWeight: FontWeight.w800,
+                        fontSize: 15,
+                        color: _kAccent,
+                      ),
+                    ),
+                    Text(
+                      _hasGeminiKey
+                          ? 'Terhubung dengan Google Gemini API'
+                          : 'Ringkasan otomatis (atur API Key untuk Gemini AI)',
+                      style: GoogleFonts.plusJakartaSans(
+                        fontSize: 11,
+                        color: Colors.grey.shade700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: 'Atur API Key Gemini',
+                onPressed: _showGeminiApiKeyDialog,
+                icon: Icon(
+                  Icons.key_rounded,
+                  color: _hasGeminiKey ? const Color(0xFF1B5E20) : _kPrimary,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _geminiQuestionCtrl,
+                  decoration: InputDecoration(
+                    hintText:
+                        'Tanya asisten (opsional, mis. saran stok minggu ini)...',
+                    hintStyle: GoogleFonts.plusJakartaSans(fontSize: 12),
+                    isDense: true,
+                    contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 11),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              FilledButton.icon(
+                style: FilledButton.styleFrom(backgroundColor: _kPrimary),
+                onPressed: _geminiLoading ? null : _generateGeminiInsight,
+                icon: _geminiLoading
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          color: Colors.white,
+                          strokeWidth: 2,
+                        ),
+                      )
+                    : const Icon(Icons.auto_awesome_rounded, size: 18),
+                label: Text(
+                  _geminiLoading ? 'Menganalisis...' : 'Analisis AI',
+                  style: GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ),
+          if (_geminiResult != null) ...[
+            const SizedBox(height: 14),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF4F9FF),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFFD6ECF8)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: _geminiResult!.fromGeminiApi
+                              ? const Color(0xFF1B5E20).withValues(alpha: 0.12)
+                              : const Color(0xFFE65100).withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          _geminiResult!.fromGeminiApi
+                              ? 'Google Gemini AI'
+                              : 'Ringkasan Lokal',
+                          style: GoogleFonts.plusJakartaSans(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            color: _geminiResult!.fromGeminiApi
+                                ? const Color(0xFF1B5E20)
+                                : const Color(0xFFE65100),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (_geminiResult!.note != null) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      _geminiResult!.note!,
+                      style: GoogleFonts.plusJakartaSans(
+                        fontSize: 11,
+                        color: const Color(0xFFE65100),
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 8),
+                  SelectableText(
+                    _geminiResult!.content,
+                    style: GoogleFonts.plusJakartaSans(
+                      fontSize: 13,
+                      height: 1.5,
+                      color: Colors.grey.shade900,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLinearRegressionStockCard(List<Map<String, dynamic>> items) {
+    if (items.isEmpty) {
+      return _emptyState('Belum ada data produk untuk analisis regresi stok.');
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFE1F0FA)),
+        boxShadow: [
+          BoxShadow(color: Colors.black.withValues(alpha: 0.05), blurRadius: 8),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Status stok dihitung real-time dari stok saat ini, batas minimum manual, dan proyeksi penjualan harian 7 hari (Linear Regression).',
+            style: GoogleFonts.plusJakartaSans(
+              fontSize: 11,
+              color: Colors.grey.shade700,
+            ),
+          ),
+          const SizedBox(height: 12),
+          ...items.take(10).map((item) {
+            final status = (item['stock_status'] ?? 'Aman').toString();
+            final stock = (item['stock'] as num?)?.toInt() ?? 0;
+            final minStock = (item['min_stock'] as num?)?.toInt() ?? 5;
+            final predicted7 =
+                (item['predicted_7_days'] as num?)?.toDouble() ?? 0.0;
+            final restockQty =
+                (item['recommended_restock_qty'] as num?)?.toInt() ?? 0;
+
+            final Color badgeColor;
+            if (status == 'Segera Restock') {
+              badgeColor = const Color(0xFFB71C1C);
+            } else if (status == 'Menipis') {
+              badgeColor = const Color(0xFFE65100);
+            } else {
+              badgeColor = const Color(0xFF1B5E20);
+            }
+
+            return Container(
+              margin: const EdgeInsets.only(bottom: 10),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF9FCFF),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: badgeColor.withValues(alpha: 0.2)),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          item['name']?.toString() ?? '-',
+                          style: GoogleFonts.plusJakartaSans(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 13,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          'Stok: $stock unit • Min: $minStock • Prediksi 7 hari: ${predicted7.toStringAsFixed(1)} unit',
+                          style: GoogleFonts.plusJakartaSans(
+                            fontSize: 11,
+                            color: Colors.grey.shade700,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: badgeColor.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          status,
+                          style: GoogleFonts.plusJakartaSans(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: badgeColor,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        restockQty > 0
+                            ? 'Beli ulang: +$restockQty unit'
+                            : 'Stok mencukupi',
+                        style: GoogleFonts.plusJakartaSans(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: restockQty > 0
+                              ? badgeColor
+                              : const Color(0xFF1B5E20),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            );
+          }),
+        ],
       ),
     );
   }
@@ -1243,6 +1673,16 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
             ),
             const SizedBox(height: 10),
             _clusterCard(clusters),
+            const SizedBox(height: 20),
+
+            // Prediksi stok & rekomendasi pembelian ulang (Linear Regression)
+            _dsSectionHeader(
+              Icons.inventory_2_rounded,
+              'Status Stok & Pembelian Ulang (Linear Regression)',
+              'Indikator Aman / Menipis / Segera Restock dengan estimasi jumlah pembelian ulang.',
+            ),
+            const SizedBox(height: 10),
+            _buildLinearRegressionStockCard(_restockForecasts),
             const SizedBox(height: 20),
 
             // Prioritas restock (Naive Bayes)
