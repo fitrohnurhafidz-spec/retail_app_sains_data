@@ -20,8 +20,9 @@ Penguji maupun dosen dapat masuk menggunakan **Google Sign-In** (sekali klik) at
 
 | Peran (Role) | Email | Kata Sandi | Hak Akses Utama |
 | :--- | :--- | :--- | :--- |
-| **Admin / Pemilik Toko** | `admin@smartretail.com` *(sesuaikan)* | `Admin123!` *(sesuaikan)* | Kelola master produk, atur batas stok minimum, pantau omzet, prediksi ML, & Gemini AI |
-| **Kasir** | `kasir@smartretail.com` *(sesuaikan)* | `Kasir123!` *(sesuaikan)* | Transaksi penjualan (POS), keranjang belanja, *checkout*, & pengurangan stok otomatis |
+| **Owner (Pemilik Toko)** | `owner@test.com` | `123456` | Akses penuh: kelola master produk, atur batas stok minimum, pantau omzet, prediksi ML, & Gemini AI |
+| **Admin** | `admin@test.com` | `123456` | Kelola master produk, atur batas stok minimum, pantau omzet, prediksi ML, & Gemini AI |
+| **Kasir** | `kasir@test.com` | `123456` | Transaksi penjualan (POS), keranjang belanja, *checkout*, & pengurangan stok otomatis |
 
 > **Catatan:** Jika mendaftar akun baru menggunakan tombol **Google Sign-In**, peran bawaan akan otomatis terdaftar sesuai pengaturan tabel `profiles` di Supabase.
 
