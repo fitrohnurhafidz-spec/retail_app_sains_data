@@ -1,14 +1,17 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
 import '../models/product_model.dart';
 import '../services/supabase_service.dart';
+import '../services/data_science_service.dart';
+import '../widgets/top_notification.dart';
 
 // ─── Tema Warna POS ───────────────────────────────────────────────────────────
-const _kPrimary = Color(0xFF1A237E); // indigo deep
-const _kAccent = Color(0xFF00BFA5); // teal
-const _kBg = Color(0xFFF5F7FA);
+const _kPrimary = Color(0xFF0277BD); // light blue 800
+const _kAccent = Color(0xFF01579B); // light blue 900 (contrast text)
+const _kBg = Color(0xFFF4F9FF); // biru sangat soft
 const _kCard = Colors.white;
 
 class POSScreen extends StatefulWidget {
@@ -35,16 +38,55 @@ class _POSScreenState extends State<POSScreen> {
   String _selectedPaymentMethod = 'Cash';
   final List<String> _paymentMethods = ['Cash', 'QRIS', 'Debit', 'Transfer'];
 
+  // Filter kategori
+  String _selectedCategory = 'Semua';
+
+  // Cross-selling (market basket)
+  Map<String, List<String>> _txGroups = {};
+
+  // Realtime
+  StreamSubscription<List<Product>>? _productsSub;
+
   // ── Init ────────────────────────────────────────────────────────────────────
   @override
   void initState() {
     super.initState();
     _loadProducts();
-    _searchCtrl.addListener(_onSearchChanged);
+    _subscribeProducts();
+    _loadAssociations();
+    _searchCtrl.addListener(_applyFilters);
+  }
+
+  void _subscribeProducts() {
+    _productsSub = SupabaseService.instance.watchProducts().listen(
+      (list) {
+        if (!mounted) return;
+        setState(() {
+          _allProducts = list;
+          _isLoading = false;
+          // Rekonsiliasi keranjang jika stok berubah / produk dihapus.
+          final byId = {for (final p in list) p.id: p};
+          final ids = _cart.keys.toList();
+          for (final id in ids) {
+            final p = byId[id];
+            if (p == null || p.stock <= 0) {
+              _cart.remove(id);
+            } else if ((_cart[id] ?? 0) > p.stock) {
+              _cart[id] = p.stock;
+            }
+          }
+        });
+        _applyFilters();
+      },
+      onError: (_) {
+        if (mounted) setState(() => _isLoading = false);
+      },
+    );
   }
 
   @override
   void dispose() {
+    _productsSub?.cancel();
     _searchCtrl.dispose();
     _paymentCtrl.dispose();
     _searchFocus.dispose();
@@ -58,26 +100,51 @@ class _POSScreenState extends State<POSScreen> {
       final list = await SupabaseService.instance.getProducts();
       setState(() {
         _allProducts = list;
-        _filteredProducts = list;
         _isLoading = false;
       });
+      _applyFilters();
     } catch (_) {
+      if (!mounted) return;
       setState(() => _isLoading = false);
-      _showToast('Gagal memuat produk. Menggunakan data lokal.', isError: true);
+      TopNotification.show(
+        context,
+        'Gagal memuat produk. Menggunakan data lokal.',
+        TopNotificationType.warning,
+      );
     }
   }
 
-  // ── Search ──────────────────────────────────────────────────────────────────
-  void _onSearchChanged() {
+  Future<void> _loadAssociations() async {
+    final groups = await SupabaseService.instance.getTransactionItemGroups();
+    if (!mounted) return;
+    setState(() => _txGroups = groups);
+  }
+
+  // ── Search & Filter Kategori ────────────────────────────────────────────────
+  void _applyFilters() {
     final q = _searchCtrl.text.toLowerCase().trim();
     setState(() {
-      _filteredProducts = q.isEmpty
-          ? _allProducts
-          : _allProducts.where((p) =>
-              p.name.toLowerCase().contains(q) ||
-              (p.sku?.toLowerCase().contains(q) ?? false) ||
-              p.id.toLowerCase().contains(q)).toList();
+      _filteredProducts = _allProducts.where((p) {
+        final matchQuery = q.isEmpty ||
+            p.name.toLowerCase().contains(q) ||
+            (p.sku?.toLowerCase().contains(q) ?? false) ||
+            p.id.toLowerCase().contains(q) ||
+            p.category.toLowerCase().contains(q);
+        final matchCategory =
+            _selectedCategory == 'Semua' || p.category == _selectedCategory;
+        return matchQuery && matchCategory;
+      }).toList();
     });
+  }
+
+  List<String> get _categories {
+    final cats = _allProducts.map((p) => p.category).toSet().toList()..sort();
+    return ['Semua', ...cats];
+  }
+
+  void _selectCategory(String cat) {
+    _selectedCategory = cat;
+    _applyFilters();
   }
 
   void _onSearchSubmit(String value) {
@@ -104,11 +171,38 @@ class _POSScreenState extends State<POSScreen> {
   void _addToCart(Product product) {
     final currentQty = _cart[product.id] ?? 0;
     if (currentQty >= product.stock) {
-      _showToast('Stok ${product.name} tidak mencukupi! (Tersisa ${product.stock})',
-          isError: true);
+      TopNotification.show(
+        context,
+        'Stok ${product.name} tidak mencukupi! (Tersisa ${product.stock})',
+        TopNotificationType.warning,
+      );
       return;
     }
     setState(() => _cart[product.id] = currentQty + 1);
+    _showCrossSellSuggestion(product);
+  }
+
+  void _showCrossSellSuggestion(Product product) {
+    if (_txGroups.isEmpty) return;
+    final recs = DataScienceService.crossSellRecommendations(_txGroups, product.id);
+    if (recs.isEmpty) return;
+    Product? rec;
+    for (final id in recs) {
+      try {
+        rec = _allProducts.firstWhere((p) => p.id == id);
+        break;
+      } catch (_) {}
+    }
+    if (rec == null) return;
+    final recommended = rec;
+    TopNotification.show(
+      context,
+      'Saran cross-sell: ${recommended.name}',
+      TopNotificationType.warning,
+      duration: const Duration(seconds: 3),
+      actionLabel: 'Tambah',
+      onAction: () => _addToCart(recommended),
+    );
   }
 
   void _decreaseFromCart(Product product) {
@@ -165,7 +259,11 @@ class _POSScreenState extends State<POSScreen> {
     if (_selectedPaymentMethod == 'Cash') {
       final paid = double.tryParse(_paymentCtrl.text.replaceAll('.', '').replaceAll(',', '')) ?? 0;
       if (paid < _totalPrice) {
-        _showToast('Jumlah uang yang dibayar kurang!', isError: true);
+        TopNotification.show(
+          context,
+          'Jumlah uang yang dibayar kurang!',
+          TopNotificationType.warning,
+        );
         return;
       }
     }
@@ -173,51 +271,41 @@ class _POSScreenState extends State<POSScreen> {
     setState(() => _isProcessing = true);
 
     try {
-      final success = await SupabaseService.instance.saveTransaction(
+      final result = await SupabaseService.instance.saveTransaction(
         totalAmount: _totalPrice,
         paymentMethod: _selectedPaymentMethod,
         items: _cartItems,
       );
 
-      if (success) {
-        // Kurangi stok local agar UI konsisten
-        _cart.forEach((productId, qty) {
-          final idx = _allProducts.indexWhere((p) => p.id == productId);
-          if (idx != -1) _allProducts[idx].stock -= qty;
-        });
+      if (!mounted) return;
+      if (result.success) {
+        // Stok adalah source of truth database. process_sale sudah memotong
+        // stok di database; watchProducts() akan memperbarui UI otomatis.
         _clearCart();
         _paymentCtrl.clear();
-        _showToast('✅ Transaksi berhasil disimpan!', isError: false);
+        TopNotification.show(
+          context,
+          'Transaksi berhasil & stok produk diperbarui!',
+          TopNotificationType.success,
+        );
       } else {
-        _showToast('Transaksi gagal. Periksa koneksi.', isError: true);
+        TopNotification.show(
+          context,
+          result.error ?? 'Transaksi gagal. Periksa koneksi.',
+          TopNotificationType.error,
+        );
       }
     } catch (e) {
-      _showToast('Error: ${e.toString()}', isError: true);
+      if (mounted) {
+        TopNotification.show(
+          context,
+          'Error: ${e.toString()}',
+          TopNotificationType.error,
+        );
+      }
     } finally {
-      setState(() => _isProcessing = false);
+      if (mounted) setState(() => _isProcessing = false);
     }
-  }
-
-  // ── Toast ───────────────────────────────────────────────────────────────────
-  void _showToast(String message, {required bool isError}) {
-    ScaffoldMessenger.of(context).clearSnackBars();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Row(
-          children: [
-            Icon(isError ? Icons.error_outline : Icons.check_circle_outline,
-                color: Colors.white, size: 20),
-            const SizedBox(width: 10),
-            Expanded(child: Text(message, style: GoogleFonts.plusJakartaSans())),
-          ],
-        ),
-        backgroundColor: isError ? const Color(0xFFD32F2F) : const Color(0xFF1B5E20),
-        behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-        margin: const EdgeInsets.all(16),
-        duration: Duration(seconds: isError ? 4 : 2),
-      ),
-    );
   }
 
   // ── Build ───────────────────────────────────────────────────────────────────
@@ -264,6 +352,13 @@ class _POSScreenState extends State<POSScreen> {
           style: GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w700)),
       actions: [
         IconButton(
+          icon: const Icon(Icons.logout_rounded),
+          tooltip: 'Keluar',
+          onPressed: () async {
+            await SupabaseService.instance.client.auth.signOut();
+          },
+        ),
+        IconButton(
           icon: const Icon(Icons.refresh_rounded),
           tooltip: 'Muat ulang produk',
           onPressed: _loadProducts,
@@ -283,14 +378,60 @@ class _POSScreenState extends State<POSScreen> {
     return Column(
       children: [
         _buildSearchBar(),
+        _buildCategoryFilter(),
         Expanded(child: _buildProductGrid()),
       ],
     );
   }
 
-  Widget _buildSearchBar() {
+  Widget _buildCategoryFilter() {
     return Container(
       color: _kPrimary,
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+      child: SizedBox(
+        height: 36,
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          itemCount: _categories.length,
+          separatorBuilder: (_, __) => const SizedBox(width: 6),
+          itemBuilder: (context, index) {
+            final cat = _categories[index];
+            final selected = _selectedCategory == cat;
+            return ChoiceChip(
+              label: Text(
+                cat,
+                style: GoogleFonts.plusJakartaSans(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: Colors.white,
+                ),
+              ),
+              selected: selected,
+              showCheckmark: false,
+              onSelected: (_) => _selectCategory(cat),
+              selectedColor: _kAccent,
+              backgroundColor: Colors.white.withValues(alpha: 0.15),
+              side: BorderSide.none,
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(20)),
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 4, vertical: 0),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSearchBar() {
+    return Container(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          colors: [Color(0xFF01579B), Color(0xFF0277BD)],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+      ),
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
       child: TextField(
         controller: _searchCtrl,
@@ -300,18 +441,18 @@ class _POSScreenState extends State<POSScreen> {
         style: GoogleFonts.plusJakartaSans(color: Colors.white),
         decoration: InputDecoration(
           hintText: 'Cari nama / kode barang lalu tekan Enter...',
-          hintStyle: GoogleFonts.plusJakartaSans(color: Colors.white54),
-          prefixIcon: const Icon(Icons.search, color: Colors.white70),
+          hintStyle: GoogleFonts.plusJakartaSans(color: Colors.white),
+          prefixIcon: const Icon(Icons.search, color: Colors.white),
           suffixIcon: _searchCtrl.text.isNotEmpty
               ? IconButton(
-                  icon: const Icon(Icons.close, color: Colors.white70),
+                  icon: const Icon(Icons.close, color: Colors.white),
                   onPressed: () {
                     _searchCtrl.clear();
                     _searchFocus.requestFocus();
                   })
               : null,
           filled: true,
-          fillColor: Colors.white.withValues(alpha: 0.15),
+          fillColor: Colors.white.withValues(alpha: 0.22),
           contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
           border: OutlineInputBorder(
             borderRadius: BorderRadius.circular(14),
@@ -331,7 +472,7 @@ class _POSScreenState extends State<POSScreen> {
             const Icon(Icons.search_off_rounded, size: 64, color: Colors.black26),
             const SizedBox(height: 12),
             Text('Produk tidak ditemukan',
-                style: GoogleFonts.plusJakartaSans(color: Colors.black45)),
+                style: GoogleFonts.plusJakartaSans(color: Colors.grey.shade800)),
           ],
         ),
       );
@@ -358,15 +499,15 @@ class _POSScreenState extends State<POSScreen> {
 
     switch (status) {
       case StockStatus.empty:
-        stockColor = const Color(0xFFD32F2F);
+        stockColor = const Color(0xFFB71C1C);
         stockLabel = 'Habis';
         break;
       case StockStatus.low:
-        stockColor = const Color(0xFFF57C00);
+        stockColor = const Color(0xFFBF360C);
         stockLabel = 'Tipis (${product.stock})';
         break;
       case StockStatus.safe:
-        stockColor = const Color(0xFF388E3C);
+        stockColor = const Color(0xFF1B5E20);
         stockLabel = '${product.stock} unit';
     }
 
@@ -478,7 +619,7 @@ class _POSScreenState extends State<POSScreen> {
                   child: Center(
                     child: Text('HABIS',
                         style: GoogleFonts.plusJakartaSans(
-                            color: const Color(0xFFD32F2F),
+                            color: const Color(0xFFB71C1C),
                             fontWeight: FontWeight.w900,
                             fontSize: 16,
                             letterSpacing: 2)),
@@ -547,11 +688,11 @@ class _POSScreenState extends State<POSScreen> {
                 size: 56, color: Colors.grey.shade300),
             const SizedBox(height: 10),
             Text('Keranjang kosong',
-                style: GoogleFonts.plusJakartaSans(color: Colors.grey)),
+                style: GoogleFonts.plusJakartaSans(color: Colors.grey.shade700)),
             const SizedBox(height: 4),
             Text('Ketuk produk untuk menambahkan',
                 style: GoogleFonts.plusJakartaSans(
-                    color: Colors.grey, fontSize: 12)),
+                    color: Colors.grey.shade700, fontSize: 12)),
           ],
         ),
       );
@@ -575,7 +716,7 @@ class _POSScreenState extends State<POSScreen> {
           ),
           subtitle: Text(
             _currencyFmt.format(product.price),
-            style: GoogleFonts.plusJakartaSans(fontSize: 12, color: Colors.grey),
+            style: GoogleFonts.plusJakartaSans(fontSize: 12, color: Colors.grey.shade700),
           ),
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
@@ -583,7 +724,7 @@ class _POSScreenState extends State<POSScreen> {
               // Minus
               _circleButton(
                 icon: Icons.remove,
-                color: const Color(0xFFD32F2F),
+                color: const Color(0xFFB71C1C),
                 onTap: () => _decreaseFromCart(product),
               ),
               Padding(
@@ -726,7 +867,7 @@ class _POSScreenState extends State<POSScreen> {
                         fontWeight: FontWeight.w700,
                         color: change >= 0
                             ? const Color(0xFF388E3C)
-                            : const Color(0xFFD32F2F)),
+                            : const Color(0xFFB71C1C)),
                   ),
                 ],
               ),
@@ -836,7 +977,7 @@ class _POSScreenState extends State<POSScreen> {
               onPressed: () => Navigator.pop(context),
               child: Text('Batal', style: GoogleFonts.plusJakartaSans())),
           FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: const Color(0xFFD32F2F)),
+            style: FilledButton.styleFrom(backgroundColor: const Color(0xFFB71C1C)),
             onPressed: () {
               _clearCart();
               Navigator.pop(context);

@@ -1,6 +1,17 @@
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/product_model.dart';
 
+/// Hasil checkout agar UI bisa menampilkan pesan error yang spesifik.
+class CheckoutResult {
+  final bool success;
+  final String? error;
+
+  const CheckoutResult._({required this.success, this.error});
+  const CheckoutResult.success() : this._(success: true);
+  const CheckoutResult.failure(String message)
+      : this._(success: false, error: message);
+}
+
 class SupabaseService {
   static final SupabaseService instance = SupabaseService._internal();
   SupabaseService._internal();
@@ -23,6 +34,22 @@ class SupabaseService {
 
   SupabaseClient get client => _client ?? Supabase.instance.client;
 
+  // ─────────────────── AUTH / ROLE ───────────────────
+  User? get currentUser => client.auth.currentUser;
+
+  /// Role disimpan di user metadata (default 'kasir')
+  String get currentUserRole {
+    final user = currentUser;
+    if (user == null) return 'kasir';
+    final meta = user.userMetadata ?? {};
+    final appMeta = user.appMetadata;
+    String? role;
+    if (meta['role'] is String) role = meta['role'] as String;
+    if (role == null && appMeta['role'] is String) role = appMeta['role'] as String;
+    if (role == 'owner' || role == 'admin' || role == 'kasir') return role!;
+    return 'kasir';
+  }
+
   // ─────────────────── PRODUCTS ───────────────────
 
   Future<List<Product>> getProducts() async {
@@ -43,59 +70,92 @@ class SupabaseService {
         Product(id: '6', name: 'Susu UHT 1L', category: 'Minuman', price: 19500, stock: 12, minStock: 5),
       ];
 
+  // ─────────────────── REALTIME STREAMS ───────────────────
+
+  /// Stream produk realtime. Pastikan tabel `products` sudah masuk
+  /// publication `supabase_realtime` di Supabase Dashboard.
+  Stream<List<Product>> watchProducts() {
+    return client
+        .from('products')
+        .stream(primaryKey: ['id'])
+        .order('name')
+        .map((rows) => rows.map((e) => Product.fromJson(e)).toList());
+  }
+
+  /// Stream header transaksi realtime.
+  Stream<List<Map<String, dynamic>>> watchTransactions() {
+    return client
+        .from('transactions')
+        .stream(primaryKey: ['id'])
+        .order('created_at');
+  }
+
+  /// Stream detail transaksi realtime (untuk ringkasan unit & best seller).
+  Stream<List<Map<String, dynamic>>> watchTransactionDetails() {
+    return client.from('transaction_details').stream(primaryKey: ['id']);
+  }
+
+  /// Stream ringkasan laporan harian dari tabel `daily_reports`.
+  Stream<List<Map<String, dynamic>>> watchDailyReports() {
+    return client
+        .from('daily_reports')
+        .stream(primaryKey: ['id'])
+        .order('date');
+  }
+
   // ─────────────────── TRANSACTIONS ───────────────────
 
-  /// Simpan transaksi & kurangi stok secara langsung (tanpa RPC)
-  Future<bool> saveTransaction({
+  /// Simpan transaksi secara ATOMIK melalui RPC PostgreSQL `process_sale`.
+  ///
+  /// Di dalam satu transaksi database, RPC melakukan:
+  /// 1. insert header `transactions`,
+  /// 2. potong `products.stock` untuk setiap item,
+  /// 3. insert `transaction_details`,
+  /// 4. update `daily_reports.total_units`.
+  ///
+  /// Jika stok kurang atau salah satu item gagal, seluruh transaksi di-rollback.
+  /// Stok TIDAK dikurangi lagi di Flutter agar tidak terjadi pemotongan ganda.
+  ///
+  /// Tidak ada fallback insert manual: jalur checkout hanya RPC ini supaya
+  /// header, detail, dan stok selalu konsisten.
+  Future<CheckoutResult> saveTransaction({
     required double totalAmount,
     required String paymentMethod,
     required List<Map<String, dynamic>> items,
   }) async {
     try {
-      // 1. Insert header transaksi
-      final tx = await client
-          .from('transactions')
-          .insert({
-            'total_amount': totalAmount,
-            'payment_method': paymentMethod,
-          })
-          .select()
-          .single();
+      await client.rpc('process_sale', params: {
+        'p_total_amount': totalAmount,
+        'p_payment_method': paymentMethod,
+        'p_items': items,
+      });
+      return const CheckoutResult.success();
+    } on PostgrestException catch (e) {
+      final message = e.message.toLowerCase();
 
-      // 2. Insert detail items & kurangi stok
-      for (final item in items) {
-        await client.from('transaction_details').insert({
-          'transaction_id': tx['id'],
-          'product_id': item['product_id'],
-          'product_name': item['product_name'],
-          'quantity': item['quantity'],
-          'subtotal': item['subtotal'],
-        });
-
-        // Kurangi stok langsung (decrement via RPC, fallback ke update manual)
-        try {
-          await client.rpc('decrement_stock', params: {
-            'row_id': item['product_id'],
-            'count': item['quantity'],
-          });
-        } catch (_) {
-          // Fallback: baca stok saat ini lalu kurangi
-          final prod = await client
-              .from('products')
-              .select('stock')
-              .eq('id', item['product_id'])
-              .single();
-          final currentStock = (prod['stock'] as int);
-          final newStock = (currentStock - (item['quantity'] as int)).clamp(0, 999999);
-          await client
-              .from('products')
-              .update({'stock': newStock})
-              .eq('id', item['product_id']);
-        }
+      // RPC belum dibuat / schema cache belum memuat fungsi.
+      if (e.code == 'PGRST202' ||
+          e.code == '42883' ||
+          message.contains('could not find the function') ||
+          message.contains('function public.process_sale')) {
+        return const CheckoutResult.failure(
+          'Fungsi process_sale belum tersedia di Supabase. '
+          'Jalankan supabase_stock_fix.sql di SQL Editor, lalu coba lagi.',
+        );
       }
-      return true;
+
+      // Exception dari RAISE EXCEPTION di process_sale (stok kurang, dll).
+      if (message.contains('stok') ||
+          message.contains('stock') ||
+          message.contains('tidak mencukupi')) {
+        return const CheckoutResult.failure(
+          'Stok produk tidak mencukupi. Muat ulang daftar produk lalu coba lagi.',
+        );
+      }
+
+      return CheckoutResult.failure('Transaksi gagal: ${e.message}');
     } catch (e) {
-      return false;
+      return CheckoutResult.failure('Transaksi gagal: $e');
     }
   }
 
@@ -209,6 +269,73 @@ class SupabaseService {
   }
 
   /// Riwayat transaksi terbaru
+  /// Pendapatan per-hari untuk N hari terakhir
+  Future<List<Map<String, dynamic>>> getDailyRevenue(int days) async {
+    try {
+      final now = DateTime.now();
+      final List<Map<String, dynamic>> result = [];
+      for (int i = days - 1; i >= 0; i--) {
+        final day = DateTime(now.year, now.month, now.day - i);
+        final dayEnd = day.add(const Duration(days: 1));
+        final rev = await getTotalRevenue(from: day, to: dayEnd);
+        final cnt = await getTransactionCount(from: day, to: dayEnd);
+        result.add({'day': day, 'revenue': rev, 'txCount': cnt});
+      }
+      return result;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  /// Agregasi performa produk (total kuantitas terjual)
+  Future<List<Map<String, dynamic>>> getProductPerformance() async {
+    try {
+      final products = await getProducts();
+      final rows = await client
+          .from('transaction_details')
+          .select('product_id, product_name, quantity');
+
+      final Map<String, int> totals = {};
+      for (final r in rows as List) {
+        final id = (r['product_id'] ?? r['product_name'] ?? '').toString();
+        totals[id] = (totals[id] ?? 0) + ((r['quantity'] as num?)?.toInt() ?? 0);
+      }
+
+      return products.map((p) {
+        return {
+          'product_id': p.id,
+          'name': p.name,
+          'category': p.category,
+          'price': p.price,
+          'stock': p.stock,
+          'min_stock': p.minStock,
+          'total_qty': totals[p.id] ?? 0,
+        };
+      }).toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  /// Detail transaksi yang dikelompokkan per transaksi (untuk market basket / cross-selling)
+  Future<Map<String, List<String>>> getTransactionItemGroups() async {
+    try {
+      final rows = await client
+          .from('transaction_details')
+          .select('transaction_id, product_id, product_name');
+      final Map<String, List<String>> groups = {};
+      for (final r in rows as List) {
+        final txId = (r['transaction_id'] ?? '').toString();
+        final productId = (r['product_id'] ?? r['product_name'] ?? '').toString();
+        if (txId.isEmpty || productId.isEmpty) continue;
+        groups.putIfAbsent(txId, () => []).add(productId);
+      }
+      return groups;
+    } catch (_) {
+      return {};
+    }
+  }
+
   Future<List<Map<String, dynamic>>> getTransactionHistory({int limit = 30}) async {
     try {
       final rows = await client
@@ -231,6 +358,34 @@ class SupabaseService {
       return result;
     } catch (_) {
       return [];
+    }
+  }
+
+  // ─────────────────── PRODUCTS (CRUD) ───────────────────
+  Future<bool> createProduct(Product product) async {
+    try {
+      await client.from('products').insert(product.toJson());
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> updateProduct(Product product) async {
+    try {
+      await client.from('products').update(product.toJson()).eq('id', product.id);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> deleteProduct(String id) async {
+    try {
+      await client.from('products').delete().eq('id', id);
+      return true;
+    } catch (_) {
+      return false;
     }
   }
 }

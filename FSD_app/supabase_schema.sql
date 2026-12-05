@@ -37,3 +37,11 @@ INSERT INTO products (name, category, price, stock, min_stock) VALUES
 ('Mie Instan Goreng', 'Makanan', 3100, 120, 20),
 ('Kopi Saset Isi 10', 'Minuman', 15500, 8, 10),
 ('Susu UHT 1L', 'Minuman', 19500, 12, 5);
+
+-- 4. Tabel Profil User (Role-Based Access Control)
+CREATE TABLE IF NOT EXISTS profiles (
+    id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+    email TEXT,
+    role TEXT NOT NULL DEFAULT 'kasir' CHECK (role IN ('owner', 'admin', 'kasir')),
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
+);
